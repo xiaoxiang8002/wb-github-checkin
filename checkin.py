@@ -2,9 +2,15 @@
 """WorkBuddy 多账号每日签到 + 猫猫旅行闭环，可在任意环境运行（GitHub Actions / 本地）。
 
 纯标准库实现，零第三方依赖。凭证来源（按优先级）：
-  1. 环境变量 WB_ACCOUNTS：JSON 数组
-     [{"name":"主号","token":"...","user_id":"...","endpoint":"https://www.workbuddy.cn"}, ...]
+  1. 环境变量 WB_ACCOUNTS：JSON 数组，两种形式：
+     a) 长效 refresh_token（推荐，云端可自动换新 Bearer，彻底不依赖本机）：
+        [{"name":"主号","refresh_token":"<Offline JWT>","endpoint":"https://www.workbuddy.cn"}, ...]
+     b) 直接 Bearer token（短效，需本机定期续期）：
+        [{"name":"主号","token":"...","user_id":"...","endpoint":"https://www.workbuddy.cn"}, ...]
   2. 同目录 accounts.json（仅本地调试用，已被 .gitignore 忽略，禁止提交到仓库）
+
+refresh_token 走 /v2/plugin/auth/token/refresh 换取 28 天 Bearer；Offline token 本身
+30 天有效且可重复 refresh，存一次 Secret 后可长期云端自动续期，无需本机开机。
 
 可选环境变量：
   WB_NOTIFY_URL         企业微信机器人或自定义 webhook，用于告警
@@ -31,6 +37,7 @@ LOG.setLevel(logging.INFO)
 if not LOG.handlers:
     LOG.addHandler(logging.StreamHandler())
 
+P_TOKEN_REFRESH = "/v2/plugin/auth/token/refresh"
 P_CHECKIN_STATUS = "/v2/billing/meter/checkin-activity-status"
 P_CHECKIN_DO = "/v2/billing/meter/daily-checkin"
 P_BUDDY_INFO = "/activity/growth/buddy/info"
@@ -77,13 +84,15 @@ def _normalize(arr):
         if not isinstance(a, dict):
             continue
         token = str(a.get("token") or a.get("WB_ACCESS_TOKEN") or "")
-        if not token:
+        refresh = str(a.get("refresh_token") or a.get("refreshToken") or "")
+        if not token and not refresh:
             continue
         uid = str(a.get("user_id") or a.get("WB_USER_ID")
-                  or _jwt_payload(token).get("sub") or "")
+                  or _jwt_payload(token or refresh).get("sub") or "")
         out.append({
             "name": str(a.get("name") or ("账号%d" % (i + 1))),
             "token": token,
+            "refresh_token": refresh,
             "user_id": uid,
             "endpoint": str(a.get("endpoint") or DEFAULT_ENDPOINT),
         })
@@ -91,15 +100,19 @@ def _normalize(arr):
 
 
 def load_accounts():
-    raw = _env("WB_ACCOUNTS")
-    if raw:
+    # 优先长效 refresh token（云端可自续，无需本机）；回退短效 Bearer。
+    for name in ("WB_REFRESH_TOKENS", "WB_ACCOUNTS"):
+        raw = _env(name)
+        if not raw:
+            continue
         try:
             arr = json.loads(raw)
             got = _normalize(arr if isinstance(arr, list) else arr.get("accounts", []))
             if got:
+                LOG.info("凭证来源：%s（%d 个账号）", name, len(got))
                 return got
         except Exception as e:
-            LOG.warning("WB_ACCOUNTS 解析失败：%r", e)
+            LOG.warning("%s 解析失败：%r", name, e)
     if os.path.exists(ACCOUNTS_FILE):
         try:
             with open(ACCOUNTS_FILE, encoding="utf-8") as f:
@@ -151,6 +164,48 @@ def _http(method, path, account, body=None):
                 continue
             raise ClaimError("NETWORK", "请求 %s %s 失败" % (method, path), repr(e))
     raise ClaimError("NETWORK", "请求 %s %s 失败" % (method, path), repr(last))
+
+
+def refresh_access_token(account):
+    """用长效 Offline refresh_token 换取新 Bearer，写回 account['token']。
+
+    Offline token 30 天有效且可重复 refresh；无需回写 Secret，无需本机。
+    没有 refresh_token 的账号直接跳过（仍用原 Bearer）。
+    """
+    rt = account.get("refresh_token")
+    if not rt:
+        return {"refreshed": False, "reason": "no refresh_token"}
+    timeout = int(_env("WB_TIMEOUT", "12"))
+    endpoint = (account.get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+    req = urllib.request.Request(
+        endpoint + P_TOKEN_REFRESH, data=b"{}", method="POST",
+        headers={
+            "X-Refresh-Token": rt,
+            "X-Auth-Refresh-Source": "plugin",
+            "content-type": "application/json",
+            "accept": "application/json",
+            "user-agent": "WorkBuddy-GitHub-Checkin/1.0",
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            obj = _parse(r.read())
+    except urllib.error.HTTPError as e:
+        obj = _parse(e.read())
+    except Exception as e:
+        raise ClaimError("REFRESH_NETWORK", "刷新凭证网络失败", repr(e))
+    data = _data(obj)
+    at = data.get("accessToken")
+    if not at:
+        raise ClaimError("REFRESH_FAILED",
+                         "refresh_token 换新 Bearer 失败（可能已过期，需重新登录该账号导出）",
+                         {"code": obj.get("code"), "msg": obj.get("msg")})
+    account["token"] = at
+    # 新 Bearer 里可能带新 sub，以它为准更可靠
+    sub = _jwt_payload(at).get("sub")
+    if sub:
+        account["user_id"] = str(sub)
+    return {"refreshed": True,
+            "days_left": round((_jwt_payload(at).get("exp", 0) - time.time()) / 86400.0, 1)}
 
 
 def _data(resp):
@@ -379,6 +434,21 @@ def main():
         accounts = []
 
     for account in accounts:
+        # 长效凭证：先用 refresh_token 换全新 Bearer，再走签到/旅行闭环。
+        # 单个账号 refresh 失败只记到它的 errors，不影响其它账号。
+        try:
+            rr = refresh_access_token(account)
+            if rr.get("refreshed"):
+                LOG.info("%s：凭证已从 refresh_token 刷新（新 Bearer 剩 %s 天）",
+                         account.get("name"), rr.get("days_left"))
+        except ClaimError as e:
+            sub = {"name": account.get("name"), "ok": False,
+                   "token_health": None, "checkin": None, "travel": None,
+                   "errors": [e.as_dict()]}
+            report["accounts"].append(sub)
+            report["errors"].append(dict(e.as_dict(), account=sub["name"]))
+            report["ok"] = False
+            continue
         try:
             sub = run_account(account)
         except Exception as e:  # 兜底：单账号未预期异常不影响其它账号

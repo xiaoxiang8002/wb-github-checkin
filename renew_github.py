@@ -60,8 +60,10 @@ class MBI(ctypes.Structure):
 
 
 def workbuddy_pids():
+    # 新版客户端进程名是 WorkBuddy-app.exe，旧版是 WorkBuddy.exe；两者都扫。
     cmd = ["powershell", "-NoProfile", "-Command",
-           "Get-Process WorkBuddy -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id"]
+           "Get-Process | Where-Object { $_.Name -eq 'WorkBuddy' -or $_.Name -eq 'WorkBuddy-app' } "
+           "| Select-Object -ExpandProperty Id"]
     try:
         out = subprocess.check_output(cmd, text=True, timeout=20, **hidden_window())
         return [int(x) for x in re.findall(r"\d+", out)]
@@ -143,9 +145,13 @@ def harvest():
         uid = str(p.get("sub") or "")
         if not uid:
             continue
-        if uid not in best or exp > best[uid][0]:
-            best[uid] = (exp, t)
-    return best, len(tokens)
+        # 同一账号可能有多个 token（切换账号/会话轮换产生，sid 不同）。
+        # exp 几乎相同不能区分新旧；按 iat（签发时间）取最新的那个，避免选到已失效的旧 token。
+        iat = p.get("iat") or 0
+        if uid not in best or iat > best[uid][2]:
+            best[uid] = (exp, t, iat)
+    # 对外仍返回 (exp, token) 二元组，兼容调用方。
+    return {uid: (v[0], v[1]) for uid, v in best.items()}, len(tokens)
 
 
 def load_source(path):

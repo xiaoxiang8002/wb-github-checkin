@@ -29,6 +29,8 @@ jobs:
 
       - name: Run check-in
         env:
+          # 优先长效 refresh token（云端自动换新 Bearer，彻底不依赖本机）
+          WB_REFRESH_TOKENS: ${{ secrets.WB_REFRESH_TOKENS }}
           WB_ACCOUNTS: ${{ secrets.WB_ACCOUNTS }}
           WB_WARN_DAYS: "7"
           WB_NOTIFY_ON_SUCCESS: "0"
