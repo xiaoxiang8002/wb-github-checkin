@@ -100,8 +100,10 @@ def _normalize(arr):
 
 
 def load_accounts():
-    # 优先长效 refresh token（云端可自续，无需本机）；回退短效 Bearer。
-    for name in ("WB_REFRESH_TOKENS", "WB_ACCOUNTS"):
+    # Bearer 优先：短效但稳定（切号不会 revoke），4 账号均能签到。
+    # refresh token 曾作云端自续，但单客户端切号会 revoke 前一个 session，
+    # 导致除最后登录账号外全部 401 session revoked，故降级为回退。
+    for name in ("WB_ACCOUNTS", "WB_REFRESH_TOKENS"):
         raw = _env(name)
         if not raw:
             continue
