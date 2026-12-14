@@ -34,6 +34,12 @@ REFRESH_POOL = HERE / "watched_refresh.json"
 STATUS = HERE / "guard_status.json"
 LOG = HERE / "guard.log"
 JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}")
+UID_NAMES = {
+    "38dbf192": "主号",
+    "b13dbef0": "账号2",
+    "f81c84a9": "账号3",
+    "f93f7f15": "账号4",
+}
 INTERVAL = 15          # 扫描间隔秒
 NEW_TOKEN_MARGIN = 86400  # exp 增加超过 1 天视为新 token
 
@@ -233,7 +239,7 @@ def sync_refresh_tokens(repo):
         if not old or new_iat > old_iat:
             exp = R.jwt_payload(rt).get("exp", 0)
             known[uid] = {
-                "name": (old or {}).get("name") or ("账号" + uid[:8]),
+                "name": (old or {}).get("name") or UID_NAMES.get(uid[:8], "账号" + uid[:8]),
                 "user_id": uid,
                 "refresh_token": rt,
                 "endpoint": R.DEFAULT_ENDPOINT,
